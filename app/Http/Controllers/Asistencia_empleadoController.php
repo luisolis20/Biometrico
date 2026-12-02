@@ -53,47 +53,159 @@ class Asistencia_empleadoController extends Controller
             'data'   => $data // Enviamos la data al frontend
         ]);
     }
-    
+
     public function syncAttendance(Request $request)
     {
         $ci_empleado = $request->ci_empleado;
-        $marcacionesHC = $request->marcaciones;
+        $marcacionesHC = $request->marcaciones ?? [];
 
         foreach ($marcacionesHC as $hc) {
             // 1. Normalizar la fecha del registro
-            $fecha = $this->parseHikCentralDate($hc['fecha']);
+            $fecha = $this->parseHikCentralDate($hc['fecha'] ?? null);
+            if (!$fecha) {
+                continue;
+            }
 
-            // 2. Normalizar todas las horas de HikCentral a formato MySQL antes de operar con ellas
-            $hcHoraEntrada         = $this->parseHikCentralDateTime($hc['hora_entrada'] ?? null);
-            $hcHoraAlmuerzoSalida  = $this->parseHikCentralDateTime($hc['hora_almuerzo_salida'] ?? null);
-            $hcHoraAlmuerzoEntrada = $this->parseHikCentralDateTime($hc['hora_almuerzo_entrada'] ?? null);
-            $hcHoraSalida          = $this->parseHikCentralDateTime($hc['hora_salida'] ?? null);
+            // Función auxiliar para normalizar cualquier hora (TIME o DATETIME) a 'Y-m-d H:i:s' con la fecha del registro
+            $normalizarHora = function ($hora) use ($fecha) {
+                return $this->parseHikCentralDateTime($hora, $fecha);
+            };
 
-            // Buscar si ya existe la marcación local para esa fecha
+            // 2. Normalizar todas las horas de HikCentral antes de operar con ellas
+            $hcHoraEntrada         = $normalizarHora($hc['hora_entrada'] ?? null);
+            $hcHoraAlmuerzoSalida  = $normalizarHora($hc['hora_almuerzo_salida'] ?? null);
+            $hcHoraAlmuerzoEntrada = $normalizarHora($hc['hora_almuerzo_entrada'] ?? null);
+            $hcHoraSalida          = $normalizarHora($hc['hora_salida'] ?? null);
+
+            // 3. Consultar registro local en BD PRIMERO para tener contexto de la App
             $local = Asistencia_empleado::where('ci_empleado', $ci_empleado)
                 ->where('fecha', $fecha)
                 ->first();
 
+            $localEntradaNorm   = $local ? $normalizarHora($local->hora_entrada) : null;
+            $localSalBreakNorm  = $local ? $normalizarHora($local->hora_almuerzo_salida) : null;
+            $localEntBreakNorm  = $local ? $normalizarHora($local->hora_almuerzo_entrada) : null;
+            $localSalidaNorm    = $local ? $normalizarHora($local->hora_salida) : null;
+
+            // --- INTELIGENCIA HÍBRIDA DEL BREAK ---
+            // Si HikCentral solo trajo una marcación en el rango de break (el frontend la envía en hora_almuerzo_salida)
+            if ($hcHoraAlmuerzoSalida && !$hcHoraAlmuerzoEntrada) {
+                $unicaMarcacionBreak = $hcHoraAlmuerzoSalida;
+                $hcHoraAlmuerzoSalida = null;
+
+                if ($localSalBreakNorm) {
+                    // Si la App ya registró la salida, y esta de HC es posterior, HC es el Regreso (Entrada)
+                    if (strtotime($unicaMarcacionBreak) > strtotime($localSalBreakNorm)) {
+                        $hcHoraAlmuerzoEntrada = $unicaMarcacionBreak;
+                    } else {
+                        $hcHoraAlmuerzoSalida = $unicaMarcacionBreak;
+                    }
+                } elseif ($localEntBreakNorm && !$localSalBreakNorm) {
+                    // Si la App registró el regreso pero falta la salida, y esta de HC es anterior, HC es la Salida
+                    if (strtotime($unicaMarcacionBreak) < strtotime($localEntBreakNorm)) {
+                        $hcHoraAlmuerzoSalida = $unicaMarcacionBreak;
+                    } else {
+                        $hcHoraAlmuerzoEntrada = $unicaMarcacionBreak;
+                    }
+                } else {
+                    // Si la BD está vacía en almuerzo, asumimos que es la Salida
+                    $hcHoraAlmuerzoSalida = $unicaMarcacionBreak;
+                }
+            }
+
+            // --- VALIDACIONES DE REGLA DE 20 MINUTOS DEL BREAK (TOLERANCIA 1140s) ---
+            if ($hcHoraAlmuerzoEntrada) {
+                $soloHora = Carbon::parse($hcHoraAlmuerzoEntrada)->format('H:i:s');
+                if ($soloHora >= '15:00:00' || ($hcHoraSalida && $hcHoraAlmuerzoEntrada === $hcHoraSalida)) {
+                    $hcHoraAlmuerzoEntrada = null;
+                }
+
+                if ($hcHoraAlmuerzoEntrada) {
+                    $salidaRefStr = $this->getEarliest($localSalBreakNorm, $hcHoraAlmuerzoSalida);
+
+                    if ($salidaRefStr) {
+                        $salidaRef = Carbon::parse($salidaRefStr);
+                        $segundosTranscurridos = $salidaRef->diffInSeconds(Carbon::parse($hcHoraAlmuerzoEntrada), false);
+                        if ($segundosTranscurridos < 1140) {
+                            $hcHoraAlmuerzoEntrada = null;
+                        }
+                    }
+                }
+            }
+
+            $tieneMarcacionesHC = $hcHoraEntrada || $hcHoraSalida || $hcHoraAlmuerzoEntrada || $hcHoraAlmuerzoSalida;
+
+            // Evitar crear filas vacías si no existe registro local ni marcaciones válidas de HC
+            if (!$local && !$tieneMarcacionesHC) {
+                continue;
+            }
+
+            // 4. Actualización o Creación en BD Local
             if ($local) {
-                // Actualizar tomando la hora más temprana entre local y HikCentral (ya formateadas)
-                $local->hora_entrada          = $this->getEarliest($local->hora_entrada, $hcHoraEntrada);
-                $local->hora_almuerzo_salida  = $this->getEarliest($local->hora_almuerzo_salida, $hcHoraAlmuerzoSalida);
-                $local->hora_almuerzo_entrada = $this->getEarliest($local->hora_almuerzo_entrada, $hcHoraAlmuerzoEntrada);
-                $local->hora_salida           = $this->getEarliest($local->hora_salida, $hcHoraSalida);
-                $local->save();
+                $haCambiado = false;
+
+                // --- Entrada (la más temprana) ---
+                if ($hcHoraEntrada || $localEntradaNorm) {
+                    $horaNuevaStr = $this->getEarliest($localEntradaNorm, $hcHoraEntrada);
+                    if ($localEntradaNorm !== $horaNuevaStr || $local->sync_e_hc == 0) {
+                        $local->hora_entrada = $horaNuevaStr;
+                        $local->sync_e_hc = 1;
+                        $haCambiado = true;
+                    }
+                }
+
+                // --- Salida Almuerzo (la más temprana) ---
+                if ($hcHoraAlmuerzoSalida || $localSalBreakNorm) {
+                    $horaNuevaStr = $this->getEarliest($localSalBreakNorm, $hcHoraAlmuerzoSalida);
+                    if ($localSalBreakNorm !== $horaNuevaStr || $local->sync_sal_hc == 0) {
+                        $local->hora_almuerzo_salida = $horaNuevaStr;
+                        $local->sync_sal_hc = 1;
+                        $haCambiado = true;
+                    }
+                }
+
+                // --- Entrada Almuerzo (la más temprana) ---
+                if ($hcHoraAlmuerzoEntrada || $localEntBreakNorm) {
+                    $horaNuevaStr = $this->getEarliest($localEntBreakNorm, $hcHoraAlmuerzoEntrada);
+                    if ($localEntBreakNorm !== $horaNuevaStr || $local->sync_eal_hc == 0) {
+                        $local->hora_almuerzo_entrada = $horaNuevaStr;
+                        $local->sync_eal_hc = 1;
+                        $haCambiado = true;
+                    }
+                }
+
+                // --- Salida Final (la última) ---
+                if ($hcHoraSalida || $localSalidaNorm) {
+                    $horaNuevaStr = $this->getLatest($localSalidaNorm, $hcHoraSalida);
+                    if ($localSalidaNorm !== $horaNuevaStr || $local->sync_sa_hc == 0) {
+                        $local->hora_salida = $horaNuevaStr;
+                        $local->sync_sa_hc = 1;
+                        $haCambiado = true;
+                    }
+                }
+
+                // --- Estado ---
+                if ($local->estado_asistencia !== 'Normal') {
+                    $local->estado_asistencia = 'Normal';
+                    $haCambiado = true;
+                }
+
+                if ($haCambiado) {
+                    $local->save();
+                }
             } else {
                 // Registrar nueva marcación si no existe en BD
                 Asistencia_empleado::create([
                     'ci_empleado'           => $ci_empleado,
                     'fecha'                 => $fecha,
                     'hora_entrada'          => $hcHoraEntrada,
-                    'sync_e_hc'             => $hcHoraEntrada ? 0 : 1,
+                    'sync_e_hc'             => $hcHoraEntrada ? 1 : 0,
                     'hora_almuerzo_salida'  => $hcHoraAlmuerzoSalida,
-                    'sync_sal_hc'           => $hcHoraAlmuerzoSalida ? 0 : 1,
+                    'sync_sal_hc'           => $hcHoraAlmuerzoSalida ? 1 : 0,
                     'hora_almuerzo_entrada' => $hcHoraAlmuerzoEntrada,
-                    'sync_eal_hc'           => $hcHoraAlmuerzoEntrada ? 0 : 1,
+                    'sync_eal_hc'           => $hcHoraAlmuerzoEntrada ? 1 : 0,
                     'hora_salida'           => $hcHoraSalida,
-                    'sync_sa_hc'            => $hcHoraSalida ? 0 : 1,
+                    'sync_sa_hc'            => $hcHoraSalida ? 1 : 0,
                     'ip_marcacion'          => '190.15.134.93',
                     'campus'                => 'Campus Nuevos Horizontes - SITU',
                     'estado_asistencia'     => 'Normal',
@@ -101,7 +213,7 @@ class Asistencia_empleadoController extends Controller
             }
         }
 
-        // 3. Convertir beginTime y endTime que vienen de HikCentral para que la consulta no falle
+        // 5. Convertir beginTime y endTime que vienen de HikCentral para que la consulta no falle
         $begin = $this->parseHikCentralDate($request->beginTime);
         $end = $this->parseHikCentralDate($request->endTime);
 
@@ -115,7 +227,6 @@ class Asistencia_empleadoController extends Controller
     }
     private function parseHikCentralDate($dateStr)
     {
-        // Si viene vacío, nulo o contiene ceros estructurales
         if (!$dateStr || blank($dateStr) || str_contains($dateStr, '0000-00-00')) {
             return null;
         }
@@ -127,7 +238,6 @@ class Asistencia_empleadoController extends Controller
                 $dt = Carbon::parse($dateStr);
             }
 
-            // Si por error de parseo da un año absurdo (como -0001 o 1970), lo descartamos
             if ($dt->year < 2000) {
                 return null;
             }
@@ -139,26 +249,29 @@ class Asistencia_empleadoController extends Controller
     }
 
     /**
-     * Convierte el formato ISO 8601 de HikCentral a Y-m-d H:i:s (MySQL DATETIME)
-     * Protegido contra valores vacíos o marcas inexistentes
+     * Convierte horas ("HH:mm:ss") o timestamps ISO 8601 a Y-m-d H:i:s (MySQL DATETIME)
+     * usando $fecha como base cuando el string no incluye fecha.
      */
-    private function parseHikCentralDateTime($timeStr)
+    private function parseHikCentralDateTime($timeStr, $fecha = null)
     {
-        // Si el empleado no marcó y viene vacío o con ceros
         if (!$timeStr || blank($timeStr) || str_contains($timeStr, '0000-00-00')) {
             return null;
         }
 
         try {
-            $dt = Carbon::parse($timeStr);
+            $timeTrim = trim($timeStr);
 
-            // Si el biométrico manda un timestamp por defecto antiguo, lo hacemos null
+            // Si viene solo la hora (ej. "07:54:39") y tenemos $fecha, los combinamos
+            if ($fecha && strlen($timeTrim) <= 8 && !str_contains($timeTrim, '-')) {
+                $dt = Carbon::parse("$fecha $timeTrim");
+            } else {
+                $dt = Carbon::parse($timeTrim);
+            }
+
             if ($dt->year < 2000) {
                 return null;
             }
 
-            // NOTA: Si tus columnas en la BD son de tipo TIME (ej: 14:30:00) 
-            // en lugar de DATETIME, cambia este formato final a 'H:i:s'
             return $dt->format('Y-m-d H:i:s');
         } catch (\Exception $e) {
             return null;
@@ -172,5 +285,14 @@ class Asistencia_empleadoController extends Controller
         if (empty($time2)) return $time1;
 
         return (strtotime($time1) < strtotime($time2)) ? $time1 : $time2;
+    }
+
+    // Función auxiliar para obtener la última hora (más tardía)
+    private function getLatest($time1, $time2)
+    {
+        if (empty($time1)) return $time2;
+        if (empty($time2)) return $time1;
+
+        return (strtotime($time1) > strtotime($time2)) ? $time1 : $time2;
     }
 }

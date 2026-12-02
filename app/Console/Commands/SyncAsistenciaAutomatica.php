@@ -216,7 +216,7 @@ class SyncAsistenciaAutomatica extends Command
         }
 
         // --- BREAK (12:00 a 14:00) CON INTELIGENCIA HÍBRIDA ---
-        $marcacionesBreak = array_filter($marcaciones, fn($m) => $m['segundos'] >= 43200 && $m['segundos'] <= 50400);
+        $marcacionesBreak = array_filter($marcaciones, fn($m) => $m['segundos'] >= 43200 && $m['segundos'] <= 50460);
         
         if (!empty($marcacionesBreak)) {
             if (count($marcacionesBreak) >= 2) {
@@ -249,7 +249,7 @@ class SyncAsistenciaAutomatica extends Command
         }
 
         // --- SALIDA TRABAJO (14:00 a 23:00) ---
-        $salidas = array_filter($marcaciones, fn($m) => $m['segundos'] >= 50400 && $m['segundos'] <= 82800);
+        $salidas = array_filter($marcaciones, fn($m) => $m['segundos'] >= 50460 && $m['segundos'] <= 82800);
         if (!empty($salidas)) {
             $hcHoraSalida = end($salidas)['timeStr'];
         }
@@ -270,8 +270,8 @@ class SyncAsistenciaAutomatica extends Command
                 }
 
                 if ($salidaRef) {
-                    $minutosTranscurridos = $salidaRef->diffInMinutes(\Carbon\Carbon::parse($hcHoraAlmuerzoEntrada), false);
-                    if ($minutosTranscurridos < 20) {
+                    $segundosTranscurridos = $salidaRef->diffInSeconds(\Carbon\Carbon::parse($hcHoraAlmuerzoEntrada), false);
+                    if ($segundosTranscurridos < 1140) {
                         $hcHoraAlmuerzoEntrada = null;
                     }
                 }
